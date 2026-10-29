@@ -31,7 +31,12 @@ struct alias_object {
  * mte_alias_smoke=alias,object,kind
  * alias: 0=A, 1=B
  * object: 0..2
- * kind: 0=valid, 1=wrong tag, 2=use after free
+ * kind: 0 = valid access 
+ *	 1 = wrong-tag access
+ *	 2 = use after free
+ *	 3 = reuse with the allocator's normal random tag
+ *	 4 = reuse with a guaranteed different tag
+ *	 5 = reuse with the same tag
  */
 static int __init mte_alias_setup(char *arg)
 {
@@ -41,7 +46,7 @@ static int __init mte_alias_setup(char *arg)
 	if (sscanf(arg, "%u,%u,%u%c", &a, &o, &k, &extra) != 3)
 		return 0;
 
-	if (a > 1 || o >= NOBJECTS || k > 2)
+	if (a > 1 || o >= NOBJECTS || k > 5)
 		return 0;
 
 	probe_alias = a;
@@ -107,6 +112,90 @@ static int auto_alias_free(struct alias_object *obj)
 	obj->live = false;
 	return 0;
 }
+
+// Check whether an old pointer can access a new object that occupies the same memory slot.
+static int reuse_probe(void *aliases[2],
+		struct alias_object slots[NOBJECTS],
+		unsigned int object,
+		unsigned int alias,
+		unsigned int kind)
+{
+	struct alias_object *old = &slots[object];
+	struct alias_object *fresh;
+	u8 *stale[2];
+	u8 old_tag, new_tag;
+	unsigned int i;
+	int ret;
+
+	if (!old->live)
+		return -EINVAL;
+	old_tag = old->tag;
+	for (i = 0; i < 2; i++)
+		stale[i] = old->alias_ptr[i];
+
+	ret = auto_alias_free(old);
+	if (ret)
+		return ret;
+
+	fresh = auto_alias_alloc(aliases, slots, MTE_GRANULE_SIZE);
+	if (IS_ERR(fresh))
+		return PTR_ERR(fresh);
+
+	if (fresh != &slots[object]) {
+		pr_err("reuse: allocator selected a different slot\n");
+		return -EINVAL;
+	}
+
+	for (i = 0; i < 2; i++) {
+		if ((unsigned long)__tag_reset(stale[i]) != 
+		    (unsigned long)__tag_reset(fresh->alias_ptr[i])) {
+			pr_err("reuse: replacemtent address changed\n");
+			return -EINVAL;
+		}
+	}
+
+	new_tag = fresh->tag;
+	if (kind == 4) 
+		new_tag = (old_tag + 1) % LIVE_TAG_COUNT;
+	else if (kind == 5)
+		new_tag = old_tag;
+
+	if (kind != 3) {
+		fresh->tag = new_tag;
+		for (i = 0; i < 2; i++)
+			fresh->alias_ptr[i] = object_ptr(aliases[i], object, new_tag);
+
+		store_allocation_tag(fresh->alias_ptr[0]);
+	}
+
+	pr_info("reuse: object=%u old_tag=%u new_tag=%u\n", object, old_tag, new_tag);
+
+	WRITE_ONCE(*fresh->alias_ptr[0], 77);
+	if (READ_ONCE(*fresh->alias_ptr[1]) != 77) {
+		pr_err("reuse: replacement A-to-B check failed\n");
+		return -EIO;
+	}
+	pr_info("reuse: replacement access OK through both aliases\n");
+
+	pr_info("reuse: stale alias=%c ptr=%px; expect %s\n",
+		'A' + alias, stale[alias], old_tag == new_tag ? "access (tag collision)" : "MTE fault");
+
+	WRITE_ONCE(*stale[alias], 99);
+
+	if (old_tag != new_tag) {
+		pr_err("reuse: ERROR: stale store with different tag returned\n");
+		return -EIO;
+	}
+
+	if (READ_ONCE(*fresh->alias_ptr[1 - alias]) != 99) {
+		pr_err("reuse: collision readback failed\n");
+		return -EIO;
+	}
+
+	pr_info("reuse: confirmed: tag collision allowed stale write\n");
+	return 0;
+}
+
 
 static int __init mte_alias_init(void)
 {
@@ -182,6 +271,12 @@ static int __init mte_alias_init(void)
 		}
 		pr_info("auto alias: object=%u chosen_tag=%u A/B access OK\n", i, obj->tag);
 	}
+
+	if (probe_kind >= 3) {
+		ret = reuse_probe(aliases, slots, probe_object, probe_alias, probe_kind);
+		goto out;
+	}
+
 
 	obj = &slots[probe_object];
 	probe = obj->alias_ptr[probe_alias];

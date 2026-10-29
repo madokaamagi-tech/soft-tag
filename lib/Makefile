@@ -405,3 +405,5 @@ obj-$(CONFIG_KASAN_HW_TAGS) += pte_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += alias_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += mte_alias_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += tag_allocate_smoke.o
+obj-$(CONFIG_KASAN_HW_TAGS) += fault_diff_smoke.o
+obj-$(CONFIG_KASAN_HW_TAGS) += multipage_smoke.o
