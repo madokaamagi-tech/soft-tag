@@ -408,3 +408,4 @@ obj-$(CONFIG_KASAN_HW_TAGS) += tag_allocate_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += fault_diff_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += multipage_smoke.o
 obj-$(CONFIG_KASAN_HW_TAGS) += pte_control_smoke.o
+obj-$(CONFIG_KASAN_HW_TAGS) += tag_collision_eval.o

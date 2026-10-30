@@ -9,6 +9,7 @@
 
 #include <asm/asm-extable.h>
 #include <asm/ptrace.h>
+#include <asm/sysreg.h>
 
 static inline unsigned long
 get_ex_fixup(const struct exception_table_entry *ex)
@@ -56,6 +57,20 @@ ex_handler_load_unaligned_zeropad(const struct exception_table_entry *ex,
 	return true;
 }
 
+static bool ex_handler_tag_eval(const struct exception_table_entry *ex,
+				struct pt_regs *regs)
+{
+	unsigned long esr = read_sysreg(esr_el1);
+	int reg_err = FIELD_GET(EX_DATA_REG_ERR, ex->data);
+	int reg_esr = FIELD_GET(EX_DATA_REG_ESR, ex->data);
+
+	pt_regs_write_reg(regs, reg_err, -EFAULT);
+	pt_regs_write_reg(regs, reg_esr, esr);
+	regs->pc = get_ex_fixup(ex);
+
+	return true;
+}
+
 bool fixup_exception(struct pt_regs *regs)
 {
 	const struct exception_table_entry *ex;
@@ -72,6 +87,8 @@ bool fixup_exception(struct pt_regs *regs)
 		return ex_handler_uaccess_err_zero(ex, regs);
 	case EX_TYPE_LOAD_UNALIGNED_ZEROPAD:
 		return ex_handler_load_unaligned_zeropad(ex, regs);
+	case EX_TYPE_TAG_EVAL:
+		return ex_handler_tag_eval(ex, regs);
 	}
 
 	BUG();

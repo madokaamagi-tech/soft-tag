@@ -5,17 +5,21 @@
 #include <linux/bits.h>
 #include <asm/gpr-num.h>
 
+/* Chooses a handler */
 #define EX_TYPE_NONE			0
 #define EX_TYPE_BPF			1
 #define EX_TYPE_UACCESS_ERR_ZERO	2
 #define EX_TYPE_KACCESS_ERR_ZERO	3
 #define EX_TYPE_LOAD_UNALIGNED_ZEROPAD	4
+#define EX_TYPE_TAG_EVAL		5	/* set an error register and a register containing ESR */
 
 /* Data fields for EX_TYPE_UACCESS_ERR_ZERO */
 #define EX_DATA_REG_ERR_SHIFT	0
 #define EX_DATA_REG_ERR		GENMASK(4, 0)
 #define EX_DATA_REG_ZERO_SHIFT	5
 #define EX_DATA_REG_ZERO	GENMASK(9, 5)
+#define EX_DATA_REG_ESR_SHIFT	5
+#define EX_DATA_REG_ESR		GENMASK(9, 5)
 
 /* Data fields for EX_TYPE_LOAD_UNALIGNED_ZEROPAD */
 #define EX_DATA_REG_DATA_SHIFT	0
@@ -49,7 +53,7 @@
 	_ASM_EXTABLE_UACCESS_ERR_ZERO(insn, fixup, err, wzr)
 
 #define _ASM_EXTABLE_UACCESS(insn, fixup)				\
-	_ASM_EXTABLE_UACCESS_ERR_ZERO(insn, fixup, wzr, wzr)
+	_ASM_EXTABLE_UACCESS_ERR_ZERO(insn, fixup, wzr, wzr)		
 
 /*
  * Create an exception table entry for uaccess `insn`, which will branch to `fixup`
@@ -103,6 +107,14 @@
 			    EX_DATA_REG(ZERO, zero)			\
 			  ")")
 
+#define _ASM_EXTABLE_TAG_EVAL(insn, fixup, err, esr)			\
+	__DEFINE_ASM_GPR_NUMS						\
+	__ASM_EXTABLE_RAW(#insn, #fixup,				\
+			  __stringify(EX_TYPE_TAG_EVAL),			\
+			  "("						\
+			    EX_DATA_REG(ERR, err) " | "			\
+			    EX_DATA_REG(ESR, esr)			\
+			  ")")
 #define _ASM_EXTABLE_UACCESS_ERR(insn, fixup, err)			\
 	_ASM_EXTABLE_UACCESS_ERR_ZERO(insn, fixup, err, wzr)
 
