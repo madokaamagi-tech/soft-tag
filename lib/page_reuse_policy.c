@@ -2,6 +2,7 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
+#include <linux/kasan-enabled.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -12,7 +13,10 @@
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
+#include <asm/barrier.h>
 #include <asm/memory.h>
+#include <asm/mte-kasan.h>
+#include <asm/cpufeature.h>
 #include <asm/pgtable.h>
 #include <asm/set_memory.h>
 
@@ -27,6 +31,9 @@ struct pa_range {
 	int active;
 	bool live;
 	bool retired;
+	/* Original physical tags must survive our temporary ownership of pages. */
+	u8 *saved_tags;
+	bool tags_saved;
 };
 
 struct page_alias_pool {
@@ -34,6 +41,7 @@ struct page_alias_pool {
 	struct list_head ranges;
 	unsigned int nr_ranges, max_ranges;
 	bool closing;
+	bool tagged; /* Opt-in: Normal-Tagged aliases for the object allocator. */
 	bool eval_seeded;
 	struct rnd_state eval_rng;
 };
@@ -50,8 +58,39 @@ static int pa_valid(struct pa_range *r, unsigned int alias, bool enable)
 }
 
 /*
- * Release resources only for an unpublished failed construction
- * or at final pool shutdown after the caller guarantees no saved pointer can be used
+ * These helpers are research-only additions to the page backend. Snapshot the
+ * original page_alloc/KASAN tags before the object layer changes them, then
+ * restore them before returning the physical pages to page_alloc. Plain pools
+ * never execute MTE instructions or allocate a tag snapshot.
+ */
+static void pa_save_tags(struct pa_range *r)
+{
+#ifdef CONFIG_KASAN_HW_TAGS
+	unsigned int g, n = r->npages * PAGE_SIZE / 16;
+
+	for (g = 0; g < n; g++)
+		r->saved_tags[g] = mte_get_mem_tag((char *)r->alias[0] + g * 16);
+	r->tags_saved = true;
+#endif
+}
+
+static void pa_restore_tags(struct pa_range *r)
+{
+#ifdef CONFIG_KASAN_HW_TAGS
+	unsigned int g, n = r->npages * PAGE_SIZE / 16;
+
+	if (!r->tags_saved)
+		return;
+	for (g = 0; g < n; g++)
+		mte_set_mem_tag_range((char *)r->alias[0] + g * 16, 16,
+				      r->saved_tags[g], false);
+	dsb(ish);
+#endif
+}
+
+/*
+ * Release resources only after an unpublished construction fails, or at
+ * final pool shutdown after the caller guarantees no saved pointer can be used.
  */
 static int pa_release(struct pa_range *r)
 {
@@ -66,6 +105,8 @@ static int pa_release(struct pa_range *r)
 		if (ret)
 			return ret;
 	}
+	/* All aliases are valid here; no stale pointer may be in use at shutdown. */
+	pa_restore_tags(r);
 	for (i = 0; i < PAGE_ALIAS_COUNT; i++) {
 		if (r->alias[i]) {
 			vunmap(r->alias[i]);
@@ -81,6 +122,8 @@ static int pa_release(struct pa_range *r)
 		r->pages[i] = NULL;
 	}
 
+	kfree(r->saved_tags);
+	r->saved_tags = NULL;
 	return 0;
 }
 
@@ -99,6 +142,12 @@ static struct pa_range *pa_new_range(struct page_alias_pool *pool, unsigned int 
 	list_add_tail(&r->node, &pool->ranges);
 	pool->nr_ranges++;
 
+	if (pool->tagged) {
+		r->saved_tags = kmalloc(npages * PAGE_SIZE / 16, GFP_KERNEL);
+		if (!r->saved_tags)
+			goto failed;
+	}
+
 	for (i = 0; i < npages; i++) {
 		r->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		if (!r->pages[i])
@@ -106,11 +155,16 @@ static struct pa_range *pa_new_range(struct page_alias_pool *pool, unsigned int 
 	}
 	
 	for (i = 0; i < PAGE_ALIAS_COUNT; i++) {
-		r->alias[i] = vmap(r->pages, npages, VM_MAP, PAGE_KERNEL);
+		/* KASAN does not automatically retag these VM_MAP pages. */
+		r->alias[i] = vmap(r->pages, npages, VM_MAP,
+			pool->tagged ? pgprot_tagged(PAGE_KERNEL) : PAGE_KERNEL);
 		if (!r->alias[i]) {
 			ret = -ENOMEM;
 			goto failed;
 		}
+		/* Capture once while alias 0 is valid, before the first lease. */
+		if (pool->tagged && i == 0)
+			pa_save_tags(r);
 		ret = pa_valid(r, i, false);
 		if (ret)
 			goto failed;
@@ -197,6 +251,28 @@ struct page_alias_pool *page_alias_pool_create(unsigned int max_ranges)
 	pool->max_ranges = max_ranges;
 
 	return pool;
+}
+
+/*
+ * Ordinary page_alias_pool_create() and its seeded test variant retain their
+ * existing PAGE_KERNEL behavior. The object allocator owns a separate tagged
+ * pool: merely setting pointer/allocation tags on PAGE_KERNEL mappings does
+ * not enable MTE checking on those aliases.
+ */
+struct page_alias_pool *page_alias_pool_create_tagged(unsigned int max_ranges)
+{
+#ifdef CONFIG_KASAN_HW_TAGS
+	struct page_alias_pool *pool;
+
+	if (!kasan_hw_tags_enabled() || !system_supports_mte())
+		return ERR_PTR(-EOPNOTSUPP);
+	pool = page_alias_pool_create(max_ranges);
+	if (!IS_ERR(pool))
+		pool->tagged = true;
+	return pool;
+#else
+	return ERR_PTR(-EOPNOTSUPP);
+#endif
 }
 
 struct page_alias_pool *
