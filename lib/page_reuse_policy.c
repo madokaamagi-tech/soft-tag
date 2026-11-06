@@ -1,0 +1,328 @@
+#include <linux/bitops.h>
+#include <linux/err.h>
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/list.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/page_alias.h>
+#include <linux/prandom.h>
+#include <linux/random.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/vmalloc.h>
+
+#include <asm/memory.h>
+#include <asm/pgtable.h>
+#include <asm/set_memory.h>
+
+#define PA_FULL ((u16)GENMASK(PAGE_ALIAS_COUNT - 1, 0))
+
+struct pa_range {
+	struct list_head node;
+	struct page *pages[PAGE_ALIAS_MAX_PAGES];
+	void *alias[PAGE_ALIAS_COUNT];
+	unsigned int npages;
+	u16 used_aliases;
+	int active;
+	bool live;
+	bool retired;
+};
+
+struct page_alias_pool {
+	struct mutex lock;
+	struct list_head ranges;
+	unsigned int nr_ranges, max_ranges;
+	bool closing;
+	bool eval_seeded;
+	struct rnd_state eval_rng;
+};
+
+/*
+ * pa_valid(...)
+ * -> set_memory_valid(...)
+ *   -> update PTE_VALID
+ *   -> flush_tlb_kernel_range(start, end)
+ */
+static int pa_valid(struct pa_range *r, unsigned int alias, bool enable)
+{
+	return set_memory_valid((unsigned long)__tag_reset(r->alias[alias]), r->npages, enable);
+}
+
+/*
+ * Release resources only for an unpublished failed construction
+ * or at final pool shutdown after the caller guarantees no saved pointer can be used
+ */
+static int pa_release(struct pa_range *r)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < PAGE_ALIAS_COUNT; i++) {
+		if (!r->alias[i])
+			continue;
+		
+		ret = pa_valid(r, i, true);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < PAGE_ALIAS_COUNT; i++) {
+		if (r->alias[i]) {
+			vunmap(r->alias[i]);
+			r->alias[i] = NULL;
+		}
+
+	}
+	for (i = 0; i < r->npages; i++) {
+		if (!r->pages[i])
+			continue;
+
+		__free_page(r->pages[i]);
+		r->pages[i] = NULL;
+	}
+
+	return 0;
+}
+
+static struct pa_range *pa_new_range(struct page_alias_pool *pool, unsigned int npages)
+{
+	struct pa_range *r;
+	unsigned int i;
+	int ret = -ENOMEM;
+
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) 
+		return ERR_PTR(-ENOMEM);
+	r->npages = npages;
+	r->active = -1;
+
+	list_add_tail(&r->node, &pool->ranges);
+	pool->nr_ranges++;
+
+	for (i = 0; i < npages; i++) {
+		r->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!r->pages[i])
+			goto failed;
+	}
+	
+	for (i = 0; i < PAGE_ALIAS_COUNT; i++) {
+		r->alias[i] = vmap(r->pages, npages, VM_MAP, PAGE_KERNEL);
+		if (!r->alias[i]) {
+			ret = -ENOMEM;
+			goto failed;
+		}
+		ret = pa_valid(r, i, false);
+		if (ret)
+			goto failed;
+	}
+	return r;
+
+failed:
+	r->retired = true;
+	if (!pa_release(r)) {
+		list_del(&r->node);
+		pool->nr_ranges--;
+		kfree(r);
+	}
+	return ERR_PTR(ret);
+}
+
+static u32 pa_random_below(struct page_alias_pool *pool, u32 bound)
+{
+	u32 value, threshold;
+
+	if (!pool->eval_seeded)
+		return get_random_u32_below(bound);
+
+	if (bound == 1)
+		return 0;
+
+	threshold = -bound % bound;
+
+	do {
+		value = prandom_u32_state(&pool->eval_rng);
+	} while (value < threshold);
+
+	return value % bound;
+}
+
+static void *pa_activate(struct page_alias_pool *pool, struct pa_range *r)
+{
+	unsigned int candidates[PAGE_ALIAS_COUNT];
+	unsigned int count = 0, next;
+	int ret, undo;
+
+	for (next = 0; next < PAGE_ALIAS_COUNT; next++) 
+		if (!(r->used_aliases & BIT(next)))
+			candidates[count++] = next;
+
+	if (!count) {
+		r->retired = true;
+		return ERR_PTR(-ENOSPC);
+	}
+
+	next = candidates[pa_random_below(pool, count)];
+
+	r->used_aliases |= BIT(next);
+
+	ret = pa_valid(r, next, true);
+	if (ret) {
+		 undo = pa_valid(r, next, false);
+		 r->active = undo ? (int)next : -1;
+		 r->retired = true;
+		 return ERR_PTR(ret);
+	}
+	
+	memset(r->alias[next], 0, (size_t)r->npages * PAGE_SIZE);
+	r->active = next;
+	r->live = true;
+	return r->alias[next];
+}
+
+struct page_alias_pool *page_alias_pool_create(unsigned int max_ranges)
+{
+	struct page_alias_pool *pool;
+	int ret;
+
+	if (!max_ranges)
+		return ERR_PTR(-EINVAL);
+	ret = wait_for_random_bytes();
+	if (ret)
+		return ERR_PTR(ret);
+	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
+	if (!pool)
+		return ERR_PTR(-ENOMEM);
+	mutex_init(&pool->lock);
+	INIT_LIST_HEAD(&pool->ranges);
+	pool->max_ranges = max_ranges;
+
+	return pool;
+}
+
+struct page_alias_pool *
+page_alias_pool_create_seeded_for_test(unsigned int max_ranges, u64 seed)
+{
+	struct page_alias_pool *pool;
+
+	pool = page_alias_pool_create(max_ranges);
+	if (IS_ERR(pool))
+		return pool;
+
+	prandom_seed_state(&pool->eval_rng, seed);
+	pool->eval_seeded = true;
+
+	return pool;
+}
+
+void *page_alias_alloc(struct page_alias_pool *pool, size_t bytes)
+{
+	struct pa_range *r;
+	unsigned int npages;
+	void *ptr;
+
+	if (IS_ERR_OR_NULL(pool) || !bytes || bytes > PAGE_ALIAS_MAX_PAGES * (size_t) PAGE_SIZE)
+		return ERR_PTR(-EINVAL);
+	npages = DIV_ROUND_UP(bytes, PAGE_SIZE);
+
+	mutex_lock(&pool->lock);
+	if (pool->closing) {
+		ptr = ERR_PTR(-ESHUTDOWN);
+		goto out;
+	}
+
+	list_for_each_entry(r, &pool->ranges, node) {
+		if (r->live || r->retired || r->npages != npages)
+			continue;
+		if (r->used_aliases == PA_FULL) {
+			r->retired = true;
+			continue;
+		}
+		ptr = pa_activate(pool, r);
+		goto out;
+	}
+
+	if (pool->nr_ranges >= pool->max_ranges) {
+		ptr = ERR_PTR(-ENOSPC);
+		goto out;
+	}
+	r = pa_new_range(pool, npages);
+	ptr = IS_ERR(r) ? (void *)r : pa_activate(pool, r);
+out:
+	mutex_unlock(&pool->lock);
+	return ptr;
+}
+
+int page_alias_free(struct page_alias_pool *pool, const void *ptr)
+{
+	struct pa_range *r;
+	const void *base;
+	int ret = -EINVAL;
+
+	if (IS_ERR_OR_NULL(pool))
+		return -EINVAL;
+	if (!ptr)
+		return 0;
+
+	base = __tag_reset(ptr);
+	mutex_lock(&pool->lock);
+	if (pool->closing) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+
+	list_for_each_entry(r, &pool->ranges, node) {
+		if (!r->live || base != __tag_reset(r->alias[r->active]))
+			continue;
+
+		ret = pa_valid(r, r->active, false);
+		if (ret) {
+			r->retired = true;
+			goto out;
+		}
+
+		r->active = -1;
+		r->live = false;
+		if (r->used_aliases == PA_FULL)
+			r->retired = true;
+
+		goto out;
+	}
+out:
+	mutex_unlock(&pool->lock);
+	return ret;
+}
+
+int page_alias_pool_destroy(struct page_alias_pool *pool)
+{
+	struct pa_range *r, *tmp;
+	int ret = 0;
+
+	if (IS_ERR_OR_NULL(pool))
+		return -EINVAL;
+	mutex_lock(&pool->lock);
+
+	list_for_each_entry(r, &pool->ranges, node) {
+		if (r->live) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+
+	pool->closing = true;
+	list_for_each_entry_safe(r, tmp, &pool->ranges, node) {
+		ret = pa_release(r);
+		if (ret)
+			goto out;
+		list_del(&r->node);
+		pool->nr_ranges--;
+		kfree(r);
+	}
+out:
+	mutex_unlock(&pool->lock);
+	if (!ret) {
+		mutex_destroy(&pool->lock);
+		kfree(pool);
+	}
+	return ret;
+}
+
