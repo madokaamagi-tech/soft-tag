@@ -414,3 +414,4 @@ obj-$(CONFIG_KASAN_HW_TAGS) += object_reuse_policy.o
 obj-$(CONFIG_ARM64) += page_alias_demo.o
 obj-$(CONFIG_ARM64) += page_alias_eval.o
 obj-$(CONFIG_ARM64) += object_reuse_eval.o
+obj-$(CONFIG_KASAN_HW_TAGS) += softtag_cache_probe.o

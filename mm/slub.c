@@ -48,6 +48,8 @@
 
 #include "internal.h"
 
+#include "softtag_cache_trace.h"
+
 /*
  * Lock order:
  *   1. slab_mutex (Global Mutex)
@@ -2404,6 +2406,8 @@ bool slab_free_hook(struct kmem_cache *s, void *x, bool init,
 		set_orig_size(s, x, orig_size);
 
 	}
+	/* record the pointer before passing it to KASAN for free */
+	softtag_cache_trace(s, "slub-free-before-kasan", x);
 	/* KASAN might put x into memory quarantine, delaying its reuse. */
 	return !kasan_slab_free(s, x, init, still_accessible);
 }
@@ -4179,7 +4183,11 @@ bool slab_post_alloc_hook(struct kmem_cache *s, struct list_lru *lru,
 	 * As p[i] might get tagged, memset and kmemleak hook come after KASAN.
 	 */
 	for (i = 0; i < size; i++) {
+		/* record the pointer before getting tagged */
+		softtag_cache_trace(s, "slub-alloc-before-kasan", p[i]);
 		p[i] = kasan_slab_alloc(s, p[i], init_flags, kasan_init);
+		/* record the pointer that has been returned from KASAN */
+		softtag_cache_trace(s, "slub-alloc-after-kasan", p[i]);
 		if (p[i] && init && (!kasan_init ||
 				     !kasan_has_integrated_init()))
 			memset(p[i], 0, zero_size);

@@ -32,6 +32,7 @@
 
 #include "kasan.h"
 #include "../slab.h"
+#include "../softtag_cache_trace.h"
 
 struct slab *kasan_addr_to_slab(const void *addr)
 {
@@ -263,6 +264,8 @@ bool __kasan_slab_free(struct kmem_cache *cache, void *object, bool init,
 		return false;
 
 	poison_slab_object(cache, object, init, still_accessible);
+	/* check that the tagged pointer went through the poisoning function */
+	softtag_cache_trace(cache, "kasan-free-poisoned", object);
 
 	/*
 	 * If the object is put into quarantine, do not let slab put the object
@@ -344,6 +347,8 @@ void * __must_check __kasan_slab_alloc(struct kmem_cache *cache,
 
 	/* Unpoison the object and save alloc info for non-kmalloc() allocations. */
 	unpoison_slab_object(cache, tagged_object, flags, init);
+	/* check that the tagged pointer went through the unpoisoning function */
+	softtag_cache_trace(cache, "kasan-alloc-tagged", tagged_object);
 
 	return tagged_object;
 }
