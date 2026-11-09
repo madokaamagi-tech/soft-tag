@@ -4,6 +4,7 @@
 #include <linux/types.h>
 
 struct kmem_cache;
+struct page;
 
 #ifdef CONFIG_KASAN_HW_TAGS
 
@@ -14,6 +15,10 @@ bool softtag_history_cache(const struct kmem_cache *cache);
 u8 softtag_history_tag(const void *object);
 bool softtag_history_free(const void *object);
 int softtag_history_read(const void *object, u16 *used, bool *held);
+
+void softtag_history_reset_page(struct page *page);
+void *softtag_history_take_held(struct page *page);
+bool softtag_history_freed(const void *object);
 
 #else
 

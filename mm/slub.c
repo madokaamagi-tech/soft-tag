@@ -49,6 +49,7 @@
 #include "internal.h"
 
 #include "softtag_cache_trace.h"
+#include <linux/softtag_alias.h>
 
 /*
  * Lock order:
@@ -120,7 +121,7 @@
  *
  *   cpu_slab->lock local lock
  *
- *   This locks protect slowpath manipulation of all kmem_cache_cpu fields
+ *   This lock protects slowpath manipulation of all kmem_cache_cpu fields
  *   except the stat counters. This is a percpu structure manipulated only by
  *   the local cpu, so the lock protects against being preempted or interrupted
  *   by an irq. Fast path operations rely on lockless operations instead.
@@ -2400,7 +2401,7 @@ bool slab_free_hook(struct kmem_cache *s, void *x, bool init,
 		memset((char *)kasan_reset_tag(x) + inuse, 0,
 		       s->size - inuse - rsize);
 		/*
-		 * Restore orig_size, otherwize kmalloc redzone overwritten
+		 * Restore orig_size, otherwise kmalloc redzone overwritten
 		 * would be reported
 		 */
 		set_orig_size(s, x, orig_size);
@@ -3440,7 +3441,7 @@ static void flush_all(struct kmem_cache *s)
 }
 
 /*
- * Use the cpu notifier to insure that the cpu slabs are flushed when
+ * Use the cpu notifier to ensure that the cpu slabs are flushed when
  * necessary.
  */
 static int slub_cpu_dead(unsigned int cpu)
@@ -4241,10 +4242,22 @@ out:
 	return object;
 }
 
+#ifdef CONFIG_KASAN_HW_TAGS
+void *softtag_slub_alloc_raw(struct kmem_cache *s, gfp_t flags, unsigned long caller)
+{
+	return slab_alloc_node(s, NULL, flags, NUMA_NO_NODE, caller, s->object_size);
+}
+#endif
+
 void *kmem_cache_alloc_noprof(struct kmem_cache *s, gfp_t gfpflags)
 {
-	void *ret = slab_alloc_node(s, NULL, gfpflags, NUMA_NO_NODE, _RET_IP_,
-				    s->object_size);
+	void *ret;
+
+	if (softtag_alias_cache(s))
+		ret = softtag_alias_alloc(s, gfpflags, _RET_IP_);
+	else
+		ret = slab_alloc_node(s, NULL, gfpflags, NUMA_NO_NODE,
+				      _RET_IP_, s->object_size);
 
 	trace_kmem_cache_alloc(_RET_IP_, ret, s, gfpflags, NUMA_NO_NODE);
 
@@ -4630,7 +4643,7 @@ static __always_inline void do_slab_free(struct kmem_cache *s,
 
 redo:
 	/*
-	 * Determine the currently cpus per cpu slab.
+	 * Determine the current CPU's per-CPU slab.
 	 * The cpu may change afterward. However that does not matter since
 	 * data is retrieved via this pointer. If we are on the same cpu
 	 * during the cmpxchg then the free will succeed.
@@ -4782,6 +4795,18 @@ static inline struct kmem_cache *cache_from_obj(struct kmem_cache *s, void *x)
 	return cachep;
 }
 
+#ifdef CONFIG_KASAN_HW_TAGS
+void softtag_slub_free_raw(struct kmem_cache *s, void *ptr, unsigned long caller)
+{
+	slab_free(s, virt_to_slab(ptr), ptr, caller);
+}
+
+/* Return the held region to the actual free list */
+void softtag_slub_release_held(struct kmem_cache *s, void *ptr, unsigned long caller)
+{
+	do_slab_free(s, virt_to_slab(ptr), ptr, ptr, 1, caller);
+}
+#endif
 /**
  * kmem_cache_free - Deallocate an object
  * @s: The cache the allocation was from.
@@ -4789,9 +4814,17 @@ static inline struct kmem_cache *cache_from_obj(struct kmem_cache *s, void *x)
  *
  * Free an object which was previously allocated from this
  * cache.
+ *
+ * Handle aliases before interpreting pointers as SLUB addresses.
  */
 void kmem_cache_free(struct kmem_cache *s, void *x)
 {
+	if (softtag_alias_cache(s) || softtag_alias_address(x)) {
+		trace_kmem_cache_free(_RET_IP_, x, s);
+		softtag_alias_free(s, x, _RET_IP_);
+		return;
+	}
+
 	s = cache_from_obj(s, x);
 	if (!s)
 		return;
@@ -4828,6 +4861,11 @@ void kfree(const void *object)
 	struct slab *slab;
 	struct kmem_cache *s;
 	void *x = (void *)object;
+
+	if (softtag_alias_address(object)) {
+		pr_err("SOFTTAG_ALIAS: use kmem_cache_free for this pointer\n");
+		return;
+	}
 
 	trace_kfree(_RET_IP_, object);
 
@@ -4878,7 +4916,7 @@ int build_detached_freelist(struct kmem_cache *s, size_t size,
 	object = p[--size];
 	folio = virt_to_folio(object);
 	if (!s) {
-		/* Handle kalloc'ed objects */
+		/* Handle kmalloc'ed objects */
 		if (unlikely(!folio_test_slab(folio))) {
 			free_large_kmalloc(folio, object);
 			df->slab = NULL;
@@ -5124,17 +5162,17 @@ static unsigned int slub_max_order =
 static unsigned int slub_min_objects;
 
 /*
- * Calculate the order of allocation given an slab object size.
+ * Calculate the order of allocation given a slab object size.
  *
  * The order of allocation has significant impact on performance and other
  * system components. Generally order 0 allocations should be preferred since
  * order 0 does not cause fragmentation in the page allocator. Larger objects
- * be problematic to put into order 0 slabs because there may be too much
+ * can be problematic to put into order 0 slabs because there may be too much
  * unused space left. We go to a higher order if more than 1/16th of the slab
  * would be wasted.
  *
  * In order to reach satisfactory performance we must ensure that a minimum
- * number of objects is in one slab. Otherwise we may generate too much
+ * number of objects are in one slab. Otherwise we may generate too much
  * activity on the partial lists which requires taking the list_lock. This is
  * less a concern for large slabs though which are rarely used.
  *
@@ -5570,7 +5608,7 @@ static void list_slab_objects(struct kmem_cache *s, struct slab *slab)
 /*
  * Attempt to free all partial slabs on a node.
  * This is called from __kmem_cache_shutdown(). We must take list_lock
- * because sysfs file might still access partial list after the shutdowning.
+ * because sysfs file might still access partial list after shutdown.
  */
 static void free_partial(struct kmem_cache *s, struct kmem_cache_node *n)
 {

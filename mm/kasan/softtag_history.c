@@ -20,6 +20,7 @@ struct history_entry {
 	u16 used;		/* used tags (remains after free) */
 	bool live;		/* used by the caller or not */
 	bool held;		/* held by KASAN and not reusable by SLUB */
+	bool pin;		/* used to pin down a slab */
 };
 
 static struct history_entry entries[HISTORY_LIMIT];
@@ -30,15 +31,15 @@ static DEFINE_RAW_SPINLOCK(history_lock);
 static struct history_entry *history_find(const void *base)
 {
 	unsigned int i;
-	
-	for (i = 0; i < nr_entries; i++) 
+
+	for (i = 0; i < nr_entries; i++)
 		if (entries[i].base == base)
 			return &entries[i];
 
 	return NULL;
 }
 
-int softtag_history_register(struct kmem_cache *cache) 
+int softtag_history_register(struct kmem_cache *cache)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -53,7 +54,7 @@ int softtag_history_register(struct kmem_cache *cache)
 
 	if (history_cache)
 		ret = -EBUSY;
-	else 
+	else
 		smp_store_release(&history_cache, cache);
 
 	raw_spin_unlock_irqrestore(&history_lock, flags);
@@ -78,7 +79,7 @@ u8 softtag_history_tag(const void *object)
 	entry = history_find(base);
 
 	if (!entry) {
-		if (nr_entries== HISTORY_LIMIT) {
+		if (nr_entries == HISTORY_LIMIT) {
 			error = "256 history entries exhausted";
 			goto failed;
 		}
@@ -125,16 +126,21 @@ bool softtag_history_free(const void *object)
 	}
 
 	for (i = 0; i < nr_entries; i++) {
-		if (entries[i].page == entry->page && entries[i].held) {
+		if (entries[i].page == entry->page && entries[i].pin) {
 			pinned = true;
 			break;
 		}
 	}
-	
+
 	hold = !pinned || entry->used == HISTORY_FULL;
 
+	/*
+	 * Keep the first freed object as a permanent slab pin.
+	 * Exhausted objects remain held until the next generation.
+	 */
 	entry->live = false;
 	entry->held = hold;
+	entry->pin = !pinned;
 
 	raw_spin_unlock_irqrestore(&history_lock, flags);
 
@@ -159,4 +165,66 @@ int softtag_history_read(const void *object, u16 *used, bool *held)
 
 	raw_spin_unlock_irqrestore(&history_lock, flags);
 	return ret;
+}
+
+/* Check that no live objects remain, then reset non-pin tag history. */
+void softtag_history_reset_page(struct page *page)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&history_lock, flags);
+
+	for (i = 0; i < nr_entries; i++) {
+		if (entries[i].page != page)
+			continue;
+
+		if (entries[i].live) {
+			raw_spin_unlock_irqrestore(&history_lock, flags);
+			panic("SOFTTAG_ALIAS: history reset with live object\n");
+		}
+
+		if (!entries[i].pin)
+			entries[i].used = 0;
+	}
+
+	raw_spin_unlock_irqrestore(&history_lock, flags);
+}
+
+/* Return a held non-pin range whose tag history has been reset. */
+void *softtag_history_take_held(struct page *page)
+{
+	unsigned long flags;
+	unsigned int i;
+	void *base = NULL;
+
+	raw_spin_lock_irqsave(&history_lock, flags);
+
+	for (i = 0; i < nr_entries; i++) {
+		if (entries[i].page == page && entries[i].held &&
+		    !entries[i].pin && !entries[i].live && !entries[i].used) {
+			entries[i].held = false;
+			base = entries[i].base;
+			break;
+		}
+	}
+
+	raw_spin_unlock_irqrestore(&history_lock, flags);
+	return base;
+}
+
+/* Check whether KASAN's free processing reached history management. */
+bool softtag_history_freed(const void *object)
+{
+	struct history_entry *entry;
+	unsigned long flags;
+	bool freed;
+
+	raw_spin_lock_irqsave(&history_lock, flags);
+
+	entry = history_find(kasan_reset_tag(object));
+	freed = entry && !entry->live;
+
+	raw_spin_unlock_irqrestore(&history_lock, flags);
+	return freed;
 }

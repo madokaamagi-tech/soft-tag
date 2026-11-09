@@ -416,3 +416,5 @@ obj-$(CONFIG_ARM64) += page_alias_eval.o
 obj-$(CONFIG_ARM64) += object_reuse_eval.o
 obj-$(CONFIG_KASAN_HW_TAGS) += softtag_cache_probe.o
 obj-$(CONFIG_KASAN_HW_TAGS) += softtag_history_test.o
+obj-$(CONFIG_KASAN_HW_TAGS) += softtag_alias.o
+obj-$(CONFIG_KASAN_HW_TAGS) += softtag_alias_test.o
