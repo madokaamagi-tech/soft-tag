@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/panic.h>
 #include <linux/softtag_alias.h>
+#include <linux/softtag_alias_test.h>
 #include <linux/softtag_history.h>
 #include <linux/vmalloc.h>
 
@@ -23,6 +24,7 @@ struct alias_page {
 	unsigned int used;
 	unsigned int live;
 	bool active;
+	bool exposed;	/* an alias from this page has been returned to the caller */
 };
 
 struct alias_object {
@@ -38,21 +40,102 @@ static struct alias_page pages[ALIAS_PAGES];
 static struct alias_object objects[ALIAS_OBJECTS];
 static unsigned int nr_pages, nr_objects;
 static bool stopped;
+static unsigned int page_limit = ALIAS_PAGES;
+static unsigned int object_limit = ALIAS_OBJECTS;
+static unsigned int generation_limit = ALIAS_COUNT;
+static enum softtag_alias_inject inject_point;
+static unsigned int inject_skip;
+static struct softtag_alias_stats stats;
+
+/* 
+ * Decides whether to cause a fault or not. 
+ * point represents the operation being tested.
+ */
+static bool alias_inject(enum softtag_alias_inject point)
+{
+	if (inject_point != point)
+		return false;
+	if (inject_skip) {
+		inject_skip--;
+		return false;
+	}
+	inject_point = SAT_INJECT_NONE;
+	return true;
+}
+
+static void alias_failure(enum softtag_alias_reason reason, bool stop)
+{
+	stats.failures++;
+	stats.reason = reason;
+	stopped |= stop;
+	pr_info("SOFTTAG_ALIAS reason=%u stopped=%u failures=%llu\n",
+			reason, stopped, stats.failures);
+}
+
+int softtag_alias_test_limits(unsigned int npage, unsigned int nobject, unsigned int ngen)
+{
+	int ret = 0;
+
+	mutex_lock(&alias_lock);
+	if (alias_cache || nr_pages || nr_objects)
+		ret = -EBUSY;
+	else if (npage > ALIAS_PAGES || !nobject || nobject > ALIAS_OBJECTS ||
+			!ngen || ngen > ALIAS_COUNT)
+		ret = -EINVAL;
+	else {
+		page_limit = npage;
+		object_limit = nobject;
+		generation_limit = ngen;
+	}
+	mutex_unlock(&alias_lock);
+	return ret;
+}
+
+/* Set when the check fails */
+int softtag_alias_test_inject(enum softtag_alias_inject point, unsigned int skip)
+{
+	int ret = 0;
+
+	mutex_lock(&alias_lock);
+	if (point < SAT_INJECT_RAW || point > SAT_INJECT_PUBLISH)
+		ret = -EINVAL;
+	else if (inject_point != SAT_INJECT_NONE || stopped)
+		ret = -EBUSY;
+	else {
+		inject_point = point;
+		inject_skip = skip;
+	}
+	mutex_unlock(&alias_lock);
+	return ret;
+}
+
+void softtag_alias_test_stats(struct softtag_alias_stats *out)
+{
+	unsigned int i;
+
+	mutex_lock(&alias_lock);
+	*out = stats;
+	out->pages = nr_pages;
+	out->objects = nr_objects;
+	out->stopped = stopped;
+	out->live = 0;
+	for (i = 0; i < nr_pages; i++)
+		out->live += pages[i].live;
+	mutex_unlock(&alias_lock);
+}
 
 /* Register a cache to enable both tag history tracking and page aliasing */
 int softtag_alias_register(struct kmem_cache *cache)
 {
 	int ret;
 	
-	if (!kasan_hw_tags_enabled() ||
-	    system_uses_mte_async_or_asymm_mode())
+	if (!kasan_hw_tags_enabled() || system_uses_mte_async_or_asymm_mode())
 		return -EOPNOTSUPP;
-
+	mutex_lock(&alias_lock);
 	ret = softtag_history_register(cache);
-
 	if (!ret)
 		smp_store_release(&alias_cache, cache);
-	
+	mutex_unlock(&alias_lock);
 	return ret;
 }
 
@@ -71,7 +154,7 @@ static struct alias_page *alias_lookup(const void *ptr,
 {
 	unsigned long address = (unsigned long)kasan_reset_tag(ptr);
 	unsigned long start;
-	unsigned int i, g, count = READ_ONCE(nr_pages);
+	unsigned int i, g, count = smp_load_acquire(&nr_pages);
 	void *aliases;
 
 	for (i = 0; i < count; i++) {
@@ -120,6 +203,29 @@ static int alias_valid(void *aliases, bool enable)
 	return set_memory_valid((unsigned long)kasan_reset_tag(aliases), 1, enable);
 }
 
+/* Only aliases that have never been published may be unmapped. */
+static void alias_discard(struct alias_page *p)
+{
+	unsigned int i;
+	void *alias;
+
+	if (p->exposed || p->live)
+		panic("SOFTTAG_ALIAS: discard of published VA\n");
+	for (i = 0; i < ALIAS_COUNT; i++) {
+		alias = READ_ONCE(p->aliases[i]);
+		if (alias) {
+			WRITE_ONCE(p->aliases[i], NULL);
+			vunmap(kasan_reset_tag(alias));
+			stats.unmaps++;
+		}
+	}
+	p->page = NULL;
+	p->used = 0;
+	p->live = 0;
+	p->active = false;
+	p->exposed = false;
+}
+
 /* 
  * Get the alias info of raw 
  * If it doesn't exist, create 16 new aliases
@@ -129,29 +235,41 @@ static struct alias_page *alias_get_page(void *raw)
 	struct page *page = virt_to_head_page(kasan_reset_tag(raw));
 	struct alias_page *p;
 	unsigned int i;
-	void *aliases;
+	void *alias;
 
 	for (i = 0; i < nr_pages; i++)
 		if (pages[i].page == page)
-			return &pages[i];
-	
-	if (compound_order(page) || nr_pages == ALIAS_PAGES)
+			return &pages[i];	
+	if (compound_order(page)) {
+		alias_failure(SAT_ORDER, true);
 		return NULL;
-
-	p = &pages[nr_pages++];
+	}		
+	if (nr_pages == page_limit) {
+		alias_failure(SAT_PAGE_LIMIT, true);
+		return NULL;
+	}
+	
+	p = &pages[nr_pages];
 	p->page = page;
 
 	for (i = 0; i < ALIAS_COUNT; i++) {
-		aliases = vmap(&page, 1, VM_MAP, pgprot_tagged(PAGE_KERNEL));
-
-		if (!aliases)
+		alias = alias_inject(SAT_INJECT_VMAP) ? NULL :
+			vmap(&page, 1, VM_MAP, pgprot_tagged(PAGE_KERNEL));
+		if (!alias) {
+			alias_failure(SAT_VMAP, true);
+			alias_discard(p);
 			return NULL;
-		WRITE_ONCE(p->aliases[i], aliases);
-
-		if (alias_valid(aliases, false))
-			panic("SOFTTAG_ALIAS: initial invalidation failed\n");
+		}
+		WRITE_ONCE(p->aliases[i], alias);
+		stats.maps++;
+		if (alias_valid(alias, false)) {
+			alias_failure(SAT_VMAP, true);
+			alias_discard(p);
+			return NULL;
+		}
 	}
-
+	/* Publish the page only after all its alias mappings are ready. */
+	smp_store_release(&nr_pages, nr_pages + 1);
 	return p;
 }
 
@@ -167,12 +285,12 @@ static void alias_close(struct alias_page *p, unsigned long caller)
 		panic("SOFTTAG_ALIAS: old alias invalidation failed\n");
 
 	p->active = false;
+	stats.closes++;
 
 	pr_info("SOFTTAG_ALIAS close generation=%u live=0\n", p->used - 1);
 
-	if (p->used == ALIAS_COUNT) {
-		stopped = true;
-		pr_info("SOFTTAG_ALIAS exhausted: new allocations stopped\n");
+	if (p->used == generation_limit) {
+		alias_failure(SAT_GENERATION_LIMIT, true);
 		return;
 	}
 
@@ -186,7 +304,7 @@ void *softtag_alias_alloc(struct kmem_cache *cache, gfp_t flags,
 				unsigned long caller)
 {
 	struct alias_object *object;
-	struct alias_page *p;
+	struct alias_page *p = NULL;
 	void *raw, *result = NULL;
 	unsigned long offset;
 
@@ -196,24 +314,39 @@ void *softtag_alias_alloc(struct kmem_cache *cache, gfp_t flags,
 
 	mutex_lock(&alias_lock);
 
-	if (stopped || nr_objects == ALIAS_OBJECTS)
+	if (stopped)
 		goto out;
 
-	raw = softtag_slub_alloc_raw(cache, flags, caller);
-	if (!raw)
+	raw = alias_inject(SAT_INJECT_RAW) ? NULL :
+		softtag_slub_alloc_raw(cache, flags, caller);
+	if (!raw) {
+		alias_failure(SAT_RAW, false);
 		goto out;
+	}
+	stats.raw_allocs++;
+
+	object = alias_find(kasan_reset_tag(raw));
+	/* A full table still permits reuse of an already tracked address. */
+	if (!object && nr_objects == object_limit) {
+		alias_failure(SAT_OBJECT_LIMIT, true);
+		goto rollback;
+	}
 
 	p = alias_get_page(raw);
 	if (!p)
 		goto rollback;
 
 	if (!p->active) {
-		if (p->used == ALIAS_COUNT)
+		if (p->used == generation_limit) {
+			alias_failure(SAT_GENERATION_LIMIT, true);
 			goto rollback;
+		}
 
-		if (alias_valid(p->aliases[p->used], true)) {
+		if (alias_inject(SAT_INJECT_ACTIVATE) ||
+		    alias_valid(p->aliases[p->used], true)) {
 			if (alias_valid(p->aliases[p->used], false))
 				panic("SOFTTAG_ALIAS: activation rollback failed\n");
+			alias_failure(SAT_ACTIVATE, true);
 			goto rollback;
 		}
 
@@ -221,7 +354,10 @@ void *softtag_alias_alloc(struct kmem_cache *cache, gfp_t flags,
 		p->active = true;
 	}
 
-	object = alias_find(kasan_reset_tag(raw));
+	if (alias_inject(SAT_INJECT_PUBLISH)) {
+		alias_failure(SAT_PUBLISH, true);
+		goto rollback;
+	}
 
 	if (!object) {
 		object = &objects[nr_objects++];
@@ -235,6 +371,7 @@ void *softtag_alias_alloc(struct kmem_cache *cache, gfp_t flags,
 	object->raw = raw;
 	object->published = true;
 	p->live++;
+	p->exposed = true;
 
 	offset = (unsigned long)object->base & (PAGE_SIZE - 1);
 
@@ -245,12 +382,23 @@ void *softtag_alias_alloc(struct kmem_cache *cache, gfp_t flags,
 	goto out;
 
 rollback:
-	stopped = true;
 	softtag_slub_free_raw(cache, raw, caller);
+	if (!softtag_history_freed(raw))
+		panic("SOFTTAG_ALIAS: rollback did not complete history hook\n");
+	stats.rollbacks++;
 
-	pr_err("SOFTTAG_ALIAS setup failed: order, capacity or mapping; cache stopped\n");
+	if (p && !p->exposed) {
+		if (p != &pages[nr_pages - 1])
+			panic("SOFTTAG_ALIAS: unexpected unpublished page\n");
+		smp_store_release(&nr_pages, nr_pages - 1);
+		alias_discard(p);
+	} else if (p && p->active && !p->live) {
+		alias_close(p, caller);
+	}
 
 out:
+	if (!result)
+		stats.null_returns++;
 	mutex_unlock(&alias_lock);
 	return result;
 }
