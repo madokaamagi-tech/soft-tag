@@ -213,11 +213,13 @@ static void alias_discard(struct alias_page *p)
 		panic("SOFTTAG_ALIAS: discard of published VA\n");
 	for (i = 0; i < ALIAS_COUNT; i++) {
 		alias = READ_ONCE(p->aliases[i]);
-		if (alias) {
-			WRITE_ONCE(p->aliases[i], NULL);
-			vunmap(kasan_reset_tag(alias));
-			stats.unmaps++;
-		}
+		if (!alias) 
+			continue;
+		if (alias_valid(alias, true))
+			panic("SOFTTAG_ALIAS: unpublished alias restore failed\n");
+		WRITE_ONCE(p->aliases[i], NULL);
+		vunmap(kasan_reset_tag(alias));
+		stats.unmaps++;
 	}
 	p->page = NULL;
 	p->used = 0;

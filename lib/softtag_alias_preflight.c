@@ -7,6 +7,7 @@
 #include <linux/kasan.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/panic.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/softtag_alias.h>
@@ -472,6 +473,10 @@ static int __init preflight_init(void)
 	softtag_alias_test_stats(&stats);
 	if (stats.live)
 		ret = -EIO;
+	if (test_taint(TAINT_WARN)) {
+		pr_err("SOFTTAG_PREFLIGHT kernel WARNING observed; refusing PASS\n");
+		ret = -EUCLEAN;
+	}
 	pr_info("SOFTTAG_PREFLIGHT mode=%d %s ret=%d live=%u pages=%u objects=%u "
 		"maps=%llu unmaps=%llu rollbacks=%llu nulls=%llu closes=%u reason=%u stopped=%u\n",
 		mode, ret ? "FAIL" : "PASS", ret, stats.live, stats.pages,
