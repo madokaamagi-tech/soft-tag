@@ -48,9 +48,6 @@
 
 #include "internal.h"
 
-#include "softtag_cache_trace.h"
-#include <linux/softtag_alias.h>
-
 /*
  * Lock order:
  *   1. slab_mutex (Global Mutex)
@@ -2407,8 +2404,6 @@ bool slab_free_hook(struct kmem_cache *s, void *x, bool init,
 		set_orig_size(s, x, orig_size);
 
 	}
-	/* record the pointer before passing it to KASAN for free */
-	softtag_cache_trace(s, "slub-free-before-kasan", x);
 	/* KASAN might put x into memory quarantine, delaying its reuse. */
 	return !kasan_slab_free(s, x, init, still_accessible);
 }
@@ -4184,11 +4179,7 @@ bool slab_post_alloc_hook(struct kmem_cache *s, struct list_lru *lru,
 	 * As p[i] might get tagged, memset and kmemleak hook come after KASAN.
 	 */
 	for (i = 0; i < size; i++) {
-		/* record the pointer before getting tagged */
-		softtag_cache_trace(s, "slub-alloc-before-kasan", p[i]);
 		p[i] = kasan_slab_alloc(s, p[i], init_flags, kasan_init);
-		/* record the pointer that has been returned from KASAN */
-		softtag_cache_trace(s, "slub-alloc-after-kasan", p[i]);
 		if (p[i] && init && (!kasan_init ||
 				     !kasan_has_integrated_init()))
 			memset(p[i], 0, zero_size);
@@ -4242,22 +4233,10 @@ out:
 	return object;
 }
 
-#ifdef CONFIG_KASAN_HW_TAGS
-void *softtag_slub_alloc_raw(struct kmem_cache *s, gfp_t flags, unsigned long caller)
-{
-	return slab_alloc_node(s, NULL, flags, NUMA_NO_NODE, caller, s->object_size);
-}
-#endif
-
 void *kmem_cache_alloc_noprof(struct kmem_cache *s, gfp_t gfpflags)
 {
-	void *ret;
-
-	if (softtag_alias_cache(s))
-		ret = softtag_alias_alloc(s, gfpflags, _RET_IP_);
-	else
-		ret = slab_alloc_node(s, NULL, gfpflags, NUMA_NO_NODE,
-				      _RET_IP_, s->object_size);
+	void *ret = slab_alloc_node(s, NULL, gfpflags, NUMA_NO_NODE, _RET_IP_,
+				    s->object_size);
 
 	trace_kmem_cache_alloc(_RET_IP_, ret, s, gfpflags, NUMA_NO_NODE);
 
@@ -4795,18 +4774,6 @@ static inline struct kmem_cache *cache_from_obj(struct kmem_cache *s, void *x)
 	return cachep;
 }
 
-#ifdef CONFIG_KASAN_HW_TAGS
-void softtag_slub_free_raw(struct kmem_cache *s, void *ptr, unsigned long caller)
-{
-	slab_free(s, virt_to_slab(ptr), ptr, caller);
-}
-
-/* Return the held region to the actual free list */
-void softtag_slub_release_held(struct kmem_cache *s, void *ptr, unsigned long caller)
-{
-	do_slab_free(s, virt_to_slab(ptr), ptr, ptr, 1, caller);
-}
-#endif
 /**
  * kmem_cache_free - Deallocate an object
  * @s: The cache the allocation was from.
@@ -4814,17 +4781,9 @@ void softtag_slub_release_held(struct kmem_cache *s, void *ptr, unsigned long ca
  *
  * Free an object which was previously allocated from this
  * cache.
- *
- * Handle aliases before interpreting pointers as SLUB addresses.
  */
 void kmem_cache_free(struct kmem_cache *s, void *x)
 {
-	if (softtag_alias_cache(s) || softtag_alias_address(x)) {
-		trace_kmem_cache_free(_RET_IP_, x, s);
-		softtag_alias_free(s, x, _RET_IP_);
-		return;
-	}
-
 	s = cache_from_obj(s, x);
 	if (!s)
 		return;
@@ -4861,11 +4820,6 @@ void kfree(const void *object)
 	struct slab *slab;
 	struct kmem_cache *s;
 	void *x = (void *)object;
-
-	if (softtag_alias_address(object)) {
-		pr_err("SOFTTAG_ALIAS: use kmem_cache_free for this pointer\n");
-		return;
-	}
 
 	trace_kfree(_RET_IP_, object);
 

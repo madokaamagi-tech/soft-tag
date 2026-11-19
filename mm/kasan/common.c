@@ -29,11 +29,9 @@
 #include <linux/types.h>
 #include <linux/bug.h>
 #include <linux/vmalloc.h>
-#include <linux/softtag_history.h>
 
 #include "kasan.h"
 #include "../slab.h"
-#include "../softtag_cache_trace.h"
 
 struct slab *kasan_addr_to_slab(const void *addr)
 {
@@ -176,19 +174,12 @@ void __kasan_poison_new_object(struct kmem_cache *cache, void *object)
  * 2. A cache might be SLAB_TYPESAFE_BY_RCU, which means objects can be
  *    accessed after being freed. We preassign tags for objects in these
  *    caches as well.
- */	
+ */
 static inline u8 assign_tag(struct kmem_cache *cache,
 					const void *object, bool init)
 {
 	if (IS_ENABLED(CONFIG_KASAN_GENERIC))
 		return 0xff;
-
-	/* 
-	 * if an object is being allocated and the cache is the specified one,
-	 * return an unused tag
-	 */
-	if (!init && softtag_history_cache(cache))
-		return softtag_history_tag(object);
 
 	/*
 	 * If the cache neither has a constructor nor has SLAB_TYPESAFE_BY_RCU
@@ -272,15 +263,6 @@ bool __kasan_slab_free(struct kmem_cache *cache, void *object, bool init,
 		return false;
 
 	poison_slab_object(cache, object, init, still_accessible);
-	/* check that the tagged pointer went through the poisoning function */
-	softtag_cache_trace(cache, "kasan-free-poisoned", object);
-
-	/* 
-	 * If true is returned, KASAN would be treated as the owner 
-	 * and SLUB no longer reuses that region
-	 */
-	if (softtag_history_cache(cache) && softtag_history_free(object))
-		return true;
 
 	/*
 	 * If the object is put into quarantine, do not let slab put the object
@@ -362,8 +344,6 @@ void * __must_check __kasan_slab_alloc(struct kmem_cache *cache,
 
 	/* Unpoison the object and save alloc info for non-kmalloc() allocations. */
 	unpoison_slab_object(cache, tagged_object, flags, init);
-	/* check that the tagged pointer went through the unpoisoning function */
-	softtag_cache_trace(cache, "kasan-alloc-tagged", tagged_object);
 
 	return tagged_object;
 }

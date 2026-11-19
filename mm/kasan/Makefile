@@ -60,8 +60,3 @@ endif
 
 obj-$(CONFIG_KASAN_KUNIT_TEST) += kasan_test.o
 obj-$(CONFIG_KASAN_MODULE_TEST) += kasan_test_module.o
-
-CFLAGS_REMOVE_softtag_history.o = $(CC_FLAGS_FTRACE)
-CFLAGS_softtag_history.o := $(CC_FLAGS_KASAN_RUNTIME)
-
-obj-$(CONFIG_KASAN_HW_TAGS) += softtag_history.o
