@@ -3,6 +3,7 @@
 #include "softtag_heap.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -118,6 +119,128 @@ static int check_bytes(const unsigned char *pointer, size_t length,
 	return 0;
 }
 
+struct thread_test_context {
+	struct softtag_heap *heap;
+	unsigned int id;
+	int result;
+	const char *failed_at;
+	int error_number;
+	int observed_control;
+};
+
+static void *thread_heap_test(void *argument)
+{
+	struct thread_test_context *context = argument;
+	unsigned char *pointer;
+	unsigned char *grown;
+	int control;
+	size_t i;
+
+	context->failed_at = NULL;
+	context->error_number = 0;
+	context->observed_control = -1;
+
+	errno = 0;
+	if (prctl(PR_SET_TAGGED_ADDR_CTRL,
+		  PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_SYNC,
+		  0, 0, 0) != 0) {
+		context->failed_at = "PR_SET_TAGGED_ADDR_CTRL";
+		context->error_number = errno;
+		context->result = -1;
+		return NULL;
+	}
+
+	control = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+	context->observed_control = control;
+	if (control < 0 ||
+	    (control & PR_TAGGED_ADDR_ENABLE) == 0 ||
+	    (control & PR_MTE_TCF_SYNC) == 0) {
+		context->failed_at = "PR_GET_TAGGED_ADDR_CTRL validation";
+		context->error_number = errno;
+		context->result = -1;
+		return NULL;
+	}
+
+	errno = 0;
+	pointer = softtag_calloc(context->heap, 1, 32);
+	if (pointer == NULL) {
+		context->failed_at = "softtag_calloc";
+		context->error_number = errno;
+		context->result = -1;
+		return NULL;
+	}
+
+	if (pointer[0] != 0 || pointer[31] != 0) {
+		context->failed_at = "calloc zero check";
+		context->result = -1;
+		return NULL;
+	}
+
+	for (i = 0; i < 32; i++)
+		pointer[i] = (unsigned char)(context->id * 32 + i);
+
+	errno = 0;
+	grown = softtag_realloc(context->heap, pointer, 64);
+	if (grown == NULL) {
+		context->failed_at = "softtag_realloc";
+		context->error_number = errno;
+		context->result = -1;
+		return NULL;
+	}
+
+	for (i = 0; i < 32; i++) {
+		if (grown[i] != (unsigned char)(context->id * 32 + i)) {
+			context->failed_at = "realloc payload check";
+			context->result = -1;
+			(void)softtag_free(context->heap, grown);
+			return NULL;
+		}
+	}
+
+	if (softtag_free(context->heap, grown) != 0) {
+		context->failed_at = "softtag_free";
+		context->error_number = errno;
+		context->result = -1;
+		return NULL;
+	}
+
+	context->result = 0;
+	return NULL;
+}
+
+struct cross_thread_free_context {
+	struct softtag_heap *heap;
+	unsigned char *object;
+	int result;
+};
+
+static void *cross_thread_free_worker(void *argument)
+{
+	struct cross_thread_free_context *context = argument;
+
+	if (prctl(PR_SET_TAGGED_ADDR_CTRL,
+		  PR_TAGGED_ADDR_ENABLE | PR_MTE_TCF_SYNC,
+		  0, 0, 0) != 0) {
+		context->result = -1;
+		return NULL;
+	}
+
+	if (context->object[0] != 0x71) {
+		context->result = -1;
+		return NULL;
+	}
+
+	context->object[1] = 0x72;
+
+	if (softtag_free(context->heap, context->object) != 0) {
+		context->result = -1;
+		return NULL;
+	}
+
+	context->result = 0;
+	return NULL;
+}
+
 int main(void)
 {
 	struct softtag_heap *heap;
@@ -134,6 +257,18 @@ int main(void)
 	unsigned char *slot_fillers[3];
 	void *failed_realloc;
 	size_t filler_index;
+
+	pthread_t workers[2];
+	struct thread_test_context worker_contexts[2];
+	unsigned int started_workers = 0;
+	unsigned int worker_index;
+	unsigned int join_index;
+	int thread_error;
+
+	pthread_t cross_thread_worker;
+	struct cross_thread_free_context cross_thread_context;
+	unsigned char *cross_thread_object;
+	unsigned char *cross_thread_anchor;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -280,8 +415,99 @@ int main(void)
 		}
 		slot_fillers[filler_index][0] = (unsigned char)(0xc0 + filler_index);
 	}
-
 	errno = 0;
+
+	for (worker_index = 0; worker_index < 2; worker_index++) {
+		worker_contexts[worker_index].heap = heap;
+		worker_contexts[worker_index].id = worker_index;
+		worker_contexts[worker_index].result = -1;
+		worker_contexts[worker_index].failed_at = NULL;
+		worker_contexts[worker_index].error_number = 0;
+		worker_contexts[worker_index].observed_control = -1;
+
+		thread_error = pthread_create(&workers[worker_index], NULL,
+				                 thread_heap_test, &worker_contexts[worker_index]);
+		if (thread_error != 0) {
+			fprintf(stderr, "pthread_create failed: %d\n", thread_error);
+
+			for (join_index = 0; join_index < started_workers; join_index++)
+				(void)pthread_join(workers[join_index], NULL);
+
+			return EXIT_FAILURE;
+		}
+
+		started_workers++;
+	}
+
+	for (worker_index = 0; worker_index < started_workers; worker_index++) {
+		thread_error = pthread_join(workers[worker_index], NULL);
+		if (thread_error != 0) {
+			fprintf(stderr, "pthread_join failed: %d\n",
+				thread_error);
+			return EXIT_FAILURE;
+		}
+		if (worker_contexts[worker_index].result != 0) {
+			fprintf(stderr,
+				"FAIL: worker %u at %s; errno=%d control=0x%x\n",
+				worker_index,
+				worker_contexts[worker_index].failed_at,
+				worker_contexts[worker_index].error_number,
+				worker_contexts[worker_index].observed_control);
+			return EXIT_FAILURE;
+		}
+	}
+
+	puts("PASS: worker threads enabled MTE and completed heap API checks");
+
+	cross_thread_object = softtag_malloc(heap, 32);
+	cross_thread_anchor = softtag_malloc(heap, 32);
+	if (cross_thread_object == NULL || cross_thread_anchor == NULL) {
+		perror("cross-thread allocation");
+		return EXIT_FAILURE;
+	}
+
+	cross_thread_object[0] = 0x71;
+	cross_thread_anchor[0] = 0x39;
+
+	cross_thread_context.heap = heap;
+	cross_thread_context.object = cross_thread_object;
+	cross_thread_context.result = -1;
+
+	thread_error = pthread_create(&cross_thread_worker, NULL,
+				      cross_thread_free_worker,
+				      &cross_thread_context);
+	if (thread_error != 0) {
+		fprintf(stderr, "pthread_create failed: %d\n", thread_error);
+		return EXIT_FAILURE;
+	}
+
+	thread_error = pthread_join(cross_thread_worker, NULL);
+	if (thread_error != 0) {
+		fprintf(stderr, "pthread_join failed: %d\n", thread_error);
+		return EXIT_FAILURE;
+	}
+
+	if (cross_thread_context.result != 0) {
+		fprintf(stderr, "FAIL: worker could not access and free the object\n");
+		return EXIT_FAILURE;
+	}
+
+	if (expect_fault(cross_thread_object, SEGV_MTESERR,
+			 "object freed by another thread") != 0)
+		return EXIT_FAILURE;
+
+	if (cross_thread_anchor[0] != 0x39) {
+		fprintf(stderr,
+			"FAIL: cross-thread free affected the live anchor object\n");
+		return EXIT_FAILURE;
+	}
+	puts("PASS: cross-thread free invalidated its object and preserved the live anchor");
+
+	if (softtag_free(heap, cross_thread_anchor) != 0) {
+		perror("softtag_free(cross_thread_anchor)");
+		return EXIT_FAILURE;
+	}
+
 	if (softtag_heap_destroy(heap) != -1 || errno != EBUSY) {
 		fprintf(stderr,
 			"FAIL: destroy with live objects should fail with EBUSY; errno=%d\n",

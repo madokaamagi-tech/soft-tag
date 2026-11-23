@@ -20,6 +20,12 @@
 #define TAG_COUNT	16
 #define SOFTTAG_PAGE_SLOTS	4
 
+enum probe_failure_reason {
+	PROBE_FAILURE_NONE,
+	PROBE_FAILURE_NO_EXTENT,
+	PROBE_FAILURE_NO_TAG
+};
+
 struct probe_allocator {
 	int fd;
 	size_t page_size;
@@ -35,6 +41,7 @@ struct probe_allocator {
 	size_t alias_count;
 	size_t live_count;
 	int broken;
+	enum probe_failure_reason last_failure;
 };
 
 static unsigned char *tag_pointer(unsigned char *address, unsigned int tag)
@@ -185,6 +192,7 @@ static unsigned char *probe_alloc(struct probe_allocator *allocator, size_t size
 	unsigned int tag;
 	uint16_t used;
 	unsigned char *pointer;
+	int saw_free_extent = 0;
 
 	if (allocator->broken) {
 		errno = EIO;
@@ -207,6 +215,7 @@ static unsigned char *probe_alloc(struct probe_allocator *allocator, size_t size
 		}
 		if (i != needed)
 			continue;
+		saw_free_extent = 1;
 		if (first > 0 && allocator->occupied[first - 1])
 			used |= (uint16_t)(1u << allocator->live_tags[first - 1]);
 		if (first + needed < allocator->granules &&
@@ -237,6 +246,9 @@ static unsigned char *probe_alloc(struct probe_allocator *allocator, size_t size
 		allocator->live_count++;
 		return pointer;
 	}
+
+	allocator->last_failure = saw_free_extent ?
+		PROBE_FAILURE_NO_TAG : PROBE_FAILURE_NO_EXTENT;
 
 	errno = ENOSPC;
 	return NULL;
@@ -290,6 +302,7 @@ struct softtag_heap {
 	pthread_mutex_t mutex;
 	size_t page_size;
 	struct softtag_page pages[SOFTTAG_PAGE_SLOTS];
+	struct softtag_heap_stats stats;
 	int initialized;
 	int closing;
 };
@@ -361,6 +374,11 @@ static void *softtag_malloc_locked(struct softtag_heap *heap, size_t size)
 
 		if (errno != ENOSPC)
 			return NULL;
+
+		if (page->core.last_failure == PROBE_FAILURE_NO_TAG)
+			heap->stats.no_tag_for_free_extent_page_probes++;
+		else if (page->core.last_failure == PROBE_FAILURE_NO_EXTENT)
+			heap->stats.no_extent_page_probes++;
 	}
 
 	for (i = 0; i < SOFTTAG_PAGE_SLOTS; i++) {
@@ -386,6 +404,7 @@ static void *softtag_malloc_locked(struct softtag_heap *heap, size_t size)
 			return pointer;
 		}
 	}
+	heap->stats.requests_without_unused_page_slot++;
 	errno = ENOSPC;
 	return NULL;
 }
@@ -645,6 +664,30 @@ int softtag_free(struct softtag_heap *heap, void *pointer)
 
 	errno = result == 0 ? incoming_errno : saved_errno;
 	return result;
+}
+
+int softtag_heap_get_stats(struct softtag_heap *heap,
+			   struct softtag_heap_stats *stats)
+{
+	int incoming_errno = errno;
+
+	if (heap == NULL || stats == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	softtag_lock(heap);
+	if (!heap->initialized) {
+		softtag_unlock(heap);
+		errno = EINVAL;
+		return -1;
+	}
+
+	*stats = heap->stats;
+	softtag_unlock(heap);
+
+	errno = incoming_errno;
+	return 0;
 }
 
 int softtag_heap_destroy(struct softtag_heap *heap)
