@@ -844,6 +844,15 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 				vma->vm_pgoff = pgoff_unfaulted;
 		}
 
+		if (flags & MREMAP_SOFTTAG) {
+			unsigned long old_flags = vma->vm_flags;
+			unsigned long nr_pages = old_len >> PAGE_SHIFT;
+			vm_flags_clear(vma, VM_ACCESS_FLAGS);
+			vma_set_page_prot(vma);
+			vm_stat_account(mm, old_flags, -nr_pages);
+			vm_stat_account(mm, vma->vm_flags, nr_pages);
+		}
+
 		/* Because we won't unmap we don't need to touch locked_vm */
 		return new_addr;
 	}
@@ -941,6 +950,7 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 	struct vm_area_struct *vma;
 	unsigned long ret = -EINVAL;
 	unsigned long map_flags = 0;
+	bool softtag_destination_removed = false;
 
 	if (offset_in_page(new_addr))
 		goto out;
@@ -969,6 +979,27 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 	if ((mm->map_count + 2) >= sysctl_max_map_count - 3)
 		return -ENOMEM;
 
+	/*
+	 * For SOFTTAG, check the address-space limit before removing the
+	 * destination reservation. The usual DONTUNMAP check occurs later,
+	 * after do_munmap() has already removed that reservation.
+	 *
+	 * This check is conservative: the destination is still included in
+	 * total_vm here.
+	 */
+	if (flags & MREMAP_SOFTTAG) {
+		vma = vma_to_resize(addr, old_len, new_len, flags);
+		if (IS_ERR(vma)) {
+			ret = PTR_ERR(vma);
+			goto out;
+		}
+
+		if (!may_expand_vm(mm, vma->vm_flags, old_len >> PAGE_SHIFT)) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
 	if (flags & MREMAP_FIXED) {
 		/*
 		 * In mremap_to().
@@ -978,6 +1009,10 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 		ret = do_munmap(mm, new_addr, new_len, uf_unmap_early);
 		if (ret)
 			goto out;
+
+		if (flags & MREMAP_SOFTTAG)
+			softtag_destination_removed = true;
+
 	}
 
 	if (old_len > new_len) {
@@ -1020,6 +1055,22 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 		       uf_unmap);
 
 out:
+	if (softtag_destination_removed && IS_ERR_VALUE(ret)) {
+		unsigned long populate = 0;
+		unsigned long restored;
+
+		/*
+		 * The mmap write lock is held. Do not replace a mapping left
+		 * behind by an incomplete move or another recovery path.
+		 */
+		restored = do_mmap(NULL, new_addr, new_len, PROT_NONE,
+				   MAP_PRIVATE | MAP_ANONYMOUS |
+				   MAP_FIXED_NOREPLACE,
+				   0, 0, &populate, uf_unmap_early);
+		if (restored != new_addr)
+			ret = -EUCLEAN;
+	}
+
 	return ret;
 }
 
@@ -1069,7 +1120,13 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	 */
 	addr = untagged_addr(addr);
 
-	if (flags & ~(MREMAP_FIXED | MREMAP_MAYMOVE | MREMAP_DONTUNMAP))
+	if (flags & ~(MREMAP_FIXED | MREMAP_MAYMOVE |
+		      MREMAP_DONTUNMAP | MREMAP_SOFTTAG))
+		return ret;
+
+	if ((flags & MREMAP_SOFTTAG) &&
+	    flags != (MREMAP_FIXED | MREMAP_MAYMOVE |
+		      MREMAP_DONTUNMAP | MREMAP_SOFTTAG))
 		return ret;
 
 	if (flags & MREMAP_FIXED && !(flags & MREMAP_MAYMOVE))
@@ -1110,6 +1167,55 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	if (!can_modify_vma(vma)) {
 		ret = -EPERM;
 		goto out;
+	}
+
+	if (flags & MREMAP_SOFTTAG) {
+		struct vm_area_struct *dst;
+		/*
+		* Prototype restrictions:
+		* - one complete private anonymous source VMA;
+		* - equal, nonzero source and destination lengths;
+		* - no locked, special, executable, or userfaultfd mapping;
+		* - transparent huge pages disabled for the source;
+		* - destination is an inaccessible anonymous reservation.
+		*/
+		if (!old_len || old_len != new_len ||
+		    vma->vm_start != addr ||
+		    old_len != vma->vm_end - addr ||
+		    !vma_is_anonymous(vma) || vma->vm_file ||
+		    !(vma->vm_flags & VM_NOHUGEPAGE) ||
+		    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE |
+				      VM_LOCKED_MASK | VM_SPECIAL |
+				      VM_HUGETLB | VM_EXEC |
+				      VM_UFFD_MISSING | VM_UFFD_WP |
+				      VM_UFFD_MINOR))) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (offset_in_page(new_addr) |
+		    new_len > TASK_SIZE ||
+                    new_addr > TASK_SIZE - new_len ||
+		    (addr + old_len > new_addr &&
+		    new_addr + new_len > addr)) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		dst = vma_lookup(mm, new_addr);
+		if (!dst ||
+		    new_len > dst->vm_end - new_addr ||
+		    !vma_is_anonymous(dst) || dst->vm_file ||
+		    !can_modify_vma(dst) ||
+		    (dst->vm_flags & (VM_ACCESS_FLAGS |
+				      VM_SHARED | VM_MAYSHARE |
+				      VM_LOCKED_MASK | VM_SPECIAL |
+				      VM_HUGETLB |
+				      VM_UFFD_MISSING | VM_UFFD_WP |
+				      VM_UFFD_MINOR))) {
+		ret = -EINVAL;
+		goto out;
+		}
 	}
 
 	if (is_vm_hugetlb_page(vma)) {
